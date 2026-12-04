@@ -13,7 +13,7 @@ license = "MIT"
 
 [workspace.dependencies]
 arboard = { version = "3.7", default-features = false, features = ["image-data", "wayland-data-control"] }
-scarf = { git = "https://github.com/ekesti/scarf", rev = "7af0f5a" }
+scarf = { git = "https://github.com/ekesti/scarf", rev = "2dcade6" }
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }

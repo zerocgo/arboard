@@ -1,10 +1,11 @@
 use std::borrow::Cow;
+use std::path::PathBuf;
 use std::sync::{Mutex, mpsc};
 use std::thread;
 
 use ::arboard::{Clipboard as NativeClipboard, Error as NativeError, ImageData as NativeImageData};
 
-use crate::arboard::{ClipboardError, ImageData};
+use crate::arboard::{ClipboardError, ImageData, ImageSize};
 
 enum ClipboardCmd {
     GetText(mpsc::Sender<Result<String, ClipboardError>>),
@@ -12,9 +13,15 @@ enum ClipboardCmd {
         text: String,
         reply: mpsc::Sender<Result<(), ClipboardError>>,
     },
+    GetHtml(mpsc::Sender<Result<String, ClipboardError>>),
     SetHtml {
         html: String,
         alt_text: Option<String>,
+        reply: mpsc::Sender<Result<(), ClipboardError>>,
+    },
+    GetFileList(mpsc::Sender<Result<Vec<String>, ClipboardError>>),
+    SetFileList {
+        paths: Vec<PathBuf>,
         reply: mpsc::Sender<Result<(), ClipboardError>>,
     },
     GetImage(mpsc::Sender<Result<ImageData, ClipboardError>>),
@@ -26,6 +33,37 @@ enum ClipboardCmd {
     },
     Clear(mpsc::Sender<Result<(), ClipboardError>>),
     Shutdown,
+}
+
+fn prepare_file_list(paths: Vec<String>) -> Result<Vec<PathBuf>, ClipboardError> {
+    if paths.is_empty() || paths.iter().any(String::is_empty) {
+        return Err(ClipboardError::ConversionFailure);
+    }
+    Ok(paths.into_iter().map(PathBuf::from).collect())
+}
+
+fn convert_file_list(paths: Vec<PathBuf>) -> Result<Vec<String>, ClipboardError> {
+    paths
+        .into_iter()
+        .map(|path| {
+            path.into_os_string()
+                .into_string()
+                .map_err(|_| ClipboardError::ConversionFailure)
+        })
+        .collect()
+}
+
+fn copy_image_into(img: &ImageData, dst: &mut [u8]) -> Result<ImageSize, ClipboardError> {
+    let need = img.rgba.len();
+    let got = dst.len();
+    if got < need {
+        return Err(ClipboardError::BufferTooSmall { need, got });
+    }
+    dst[..need].copy_from_slice(&img.rgba);
+    Ok(ImageSize {
+        width: img.width,
+        height: img.height,
+    })
 }
 
 fn map_error(err: NativeError) -> ClipboardError {
@@ -43,7 +81,8 @@ fn map_error(err: NativeError) -> ClipboardError {
 #[allow(clippy::needless_pass_by_value)]
 pub mod arboard {
     use super::{
-        ClipboardCmd, Cow, Mutex, NativeClipboard, NativeImageData, map_error, mpsc, thread,
+        ClipboardCmd, Cow, Mutex, NativeClipboard, NativeImageData, convert_file_list,
+        copy_image_into, map_error, mpsc, prepare_file_list, thread,
     };
 
     #[scarf(pod)]
@@ -72,6 +111,10 @@ pub mod arboard {
             width: usize,
             height: usize,
             got_bytes: usize,
+        },
+        BufferTooSmall {
+            need: usize,
+            got: usize,
         },
         Unknown(String),
     }
@@ -159,6 +202,9 @@ pub mod arboard {
                             ClipboardCmd::SetText { text, reply } => {
                                 let _ = reply.send(clipboard.set_text(text).map_err(map_error));
                             }
+                            ClipboardCmd::GetHtml(reply) => {
+                                let _ = reply.send(clipboard.get().html().map_err(map_error));
+                            }
                             ClipboardCmd::SetHtml {
                                 html,
                                 alt_text,
@@ -166,6 +212,18 @@ pub mod arboard {
                             } => {
                                 let _ = reply
                                     .send(clipboard.set_html(html, alt_text).map_err(map_error));
+                            }
+                            ClipboardCmd::GetFileList(reply) => {
+                                let res = clipboard
+                                    .get()
+                                    .file_list()
+                                    .map_err(map_error)
+                                    .and_then(convert_file_list);
+                                let _ = reply.send(res);
+                            }
+                            ClipboardCmd::SetFileList { paths, reply } => {
+                                let _ = reply
+                                    .send(clipboard.set().file_list(&paths).map_err(map_error));
                             }
                             ClipboardCmd::GetImage(reply) => {
                                 let res = clipboard
@@ -230,6 +288,11 @@ pub mod arboard {
         }
 
         #[scarf(export)]
+        pub fn get_html(&self) -> Result<String, ClipboardError> {
+            self.send_cmd(ClipboardCmd::GetHtml)
+        }
+
+        #[scarf(export)]
         pub fn set_html(&self, html: &str, alt_text: Option<String>) -> Result<(), ClipboardError> {
             let owned = html.to_string();
             self.send_cmd(|reply| ClipboardCmd::SetHtml {
@@ -240,8 +303,25 @@ pub mod arboard {
         }
 
         #[scarf(export)]
+        pub fn get_file_list(&self) -> Result<Vec<String>, ClipboardError> {
+            self.send_cmd(ClipboardCmd::GetFileList)
+        }
+
+        #[scarf(export)]
+        pub fn set_file_list(&self, paths: Vec<String>) -> Result<(), ClipboardError> {
+            let paths = prepare_file_list(paths)?;
+            self.send_cmd(|reply| ClipboardCmd::SetFileList { paths, reply })
+        }
+
+        #[scarf(export)]
         pub fn get_image(&self) -> Result<ImageData, ClipboardError> {
             self.send_cmd(ClipboardCmd::GetImage)
+        }
+
+        #[scarf(export)]
+        pub fn get_image_into(&self, dst: &mut [u8]) -> Result<ImageSize, ClipboardError> {
+            let img = self.send_cmd(ClipboardCmd::GetImage)?;
+            copy_image_into(&img, dst)
         }
 
         #[scarf(export)]
@@ -270,7 +350,10 @@ pub mod arboard {
 
 #[cfg(test)]
 mod tests {
-    use super::arboard::{ClipboardError, ImageSize, validate_image_buffer};
+    use std::path::PathBuf;
+
+    use super::arboard::{ClipboardError, ImageData, ImageSize, validate_image_buffer};
+    use super::{convert_file_list, copy_image_into, prepare_file_list};
 
     #[test]
     fn validates_image_buffer_dimensions() {
@@ -306,5 +389,59 @@ mod tests {
                 got_bytes: 0,
             })
         );
+    }
+
+    #[test]
+    fn prepares_and_converts_file_lists() {
+        assert_eq!(
+            prepare_file_list(Vec::new()),
+            Err(ClipboardError::ConversionFailure)
+        );
+        assert_eq!(
+            prepare_file_list(vec![String::new()]),
+            Err(ClipboardError::ConversionFailure)
+        );
+        assert_eq!(
+            prepare_file_list(vec!["/tmp/a.txt".to_string(), String::new()]),
+            Err(ClipboardError::ConversionFailure)
+        );
+
+        let prepared =
+            prepare_file_list(vec!["/tmp/a.txt".to_string(), "/tmp/b.txt".to_string()]).unwrap();
+        assert_eq!(
+            prepared,
+            vec![PathBuf::from("/tmp/a.txt"), PathBuf::from("/tmp/b.txt")]
+        );
+        assert_eq!(
+            convert_file_list(prepared),
+            Ok(vec!["/tmp/a.txt".to_string(), "/tmp/b.txt".to_string()])
+        );
+    }
+
+    #[test]
+    fn copies_image_into_caller_buffer() {
+        let img = ImageData {
+            width: 2,
+            height: 1,
+            rgba: vec![1, 2, 3, 4, 5, 6, 7, 8],
+        };
+
+        let mut small = [0u8; 4];
+        assert_eq!(
+            copy_image_into(&img, &mut small),
+            Err(ClipboardError::BufferTooSmall { need: 8, got: 4 })
+        );
+
+        let mut dst = [0u8; 10];
+        let size = copy_image_into(&img, &mut dst).unwrap();
+        assert_eq!(
+            size,
+            ImageSize {
+                width: 2,
+                height: 1,
+            }
+        );
+        assert_eq!(&dst[..8], &img.rgba);
+        assert_eq!(&dst[8..], &[0, 0]);
     }
 }
