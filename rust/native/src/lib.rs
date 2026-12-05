@@ -77,12 +77,25 @@ fn map_error(err: NativeError) -> ClipboardError {
     }
 }
 
+fn map_html_error(err: NativeError) -> ClipboardError {
+    match err {
+        // Upstream arboard on Windows maps missing HTML clipboard data from
+        // `clipboard_win::raw::get_html` to `Error::Unknown`.
+        NativeError::Unknown { ref description }
+            if description == "failed to read clipboard string" =>
+        {
+            ClipboardError::ContentNotAvailable
+        }
+        other => map_error(other),
+    }
+}
+
 #[scarf::bridge]
 #[allow(clippy::needless_pass_by_value)]
 pub mod arboard {
     use super::{
         ClipboardCmd, Cow, Mutex, NativeClipboard, NativeImageData, convert_file_list,
-        copy_image_into, map_error, mpsc, prepare_file_list, thread,
+        copy_image_into, map_error, map_html_error, mpsc, prepare_file_list, thread,
     };
 
     #[scarf(pod)]
@@ -203,7 +216,7 @@ pub mod arboard {
                                 let _ = reply.send(clipboard.set_text(text).map_err(map_error));
                             }
                             ClipboardCmd::GetHtml(reply) => {
-                                let _ = reply.send(clipboard.get().html().map_err(map_error));
+                                let _ = reply.send(clipboard.get().html().map_err(map_html_error));
                             }
                             ClipboardCmd::SetHtml {
                                 html,
@@ -353,7 +366,9 @@ mod tests {
     use std::path::PathBuf;
 
     use super::arboard::{ClipboardError, ImageData, ImageSize, validate_image_buffer};
-    use super::{convert_file_list, copy_image_into, prepare_file_list};
+    use super::{
+        NativeError, convert_file_list, copy_image_into, map_html_error, prepare_file_list,
+    };
 
     #[test]
     fn validates_image_buffer_dimensions() {
@@ -443,5 +458,21 @@ mod tests {
         );
         assert_eq!(&dst[..8], &img.rgba);
         assert_eq!(&dst[8..], &[0, 0]);
+    }
+
+    #[test]
+    fn maps_windows_missing_html_error() {
+        assert_eq!(
+            map_html_error(NativeError::Unknown {
+                description: "failed to read clipboard string".to_string(),
+            }),
+            ClipboardError::ContentNotAvailable
+        );
+        assert_eq!(
+            map_html_error(NativeError::Unknown {
+                description: "other error".to_string(),
+            }),
+            ClipboardError::Unknown("other error".to_string())
+        );
     }
 }
