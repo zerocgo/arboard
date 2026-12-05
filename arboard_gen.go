@@ -11,7 +11,7 @@ import (
 	"sync/atomic"
 	"unsafe"
 
-	scarf "github.com/ekesti/scarf/runtime"
+	"github.com/ekesti/scarf"
 )
 
 const (
