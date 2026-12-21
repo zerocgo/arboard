@@ -11,7 +11,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/ekesti/scarf"
+	"ekesti.dev/scarf"
 )
 
 func initTestLib(t testing.TB) {
